@@ -18,7 +18,7 @@
 use std::env;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
 
@@ -29,7 +29,10 @@ USAGE:
   mcjolt inspect <mod.jar>
   mcjolt pack <mod.jar> -o <mod.dll> [--host <stub.dll>]
   mcjolt remap <in.jar> --mappings <map.tiny> --to <namespace> -o <out.jar>
-  mcjolt inject --pid <pid> --lib <agent library> [--jcmd <path to jcmd>]
+  mcjolt java
+  mcjolt jvms
+  mcjolt inject [--pid <pid>] [--lib <agent library>] [--mods <mod.jar> ...]
+                [--mods-dir <folder>] [--jcmd <path to jcmd>]
   mcjolt agent-path
 
 GUI
@@ -52,6 +55,14 @@ REMAPPING
 INJECTING
   Only the JVM's own attach route is used: jcmd <pid> JVMTI.agent_load <abs path>.
   The agent must match the JVM's architecture (64-bit JVM -> 64-bit library).
+  Without --pid the single running Java process (or the only Minecraft one) is
+  used, and jcmd is taken from the JDK found on this machine. With --mods the
+  jars are copied into the instance's mods folder (--gameDir of the process,
+  %APPDATA%\\.minecraft\\mods by default) so Fabric/Forge load them next launch.
+
+JAVA / JVMS
+  `java` lists the JDKs found here (newest first), `jvms` the running Java
+  processes; both are what `inject` picks from when no PID is given.
 ";
 
 fn main() {
@@ -72,6 +83,8 @@ fn main() {
         Some("pack") | Some("jar2dll") => cmd_pack(&args[1..]),
         Some("remap") => cmd_remap(&args[1..]),
         Some("inject") => cmd_inject(&args[1..]),
+        Some("java") | Some("jdk") => cmd_java(),
+        Some("jvms") => cmd_jvms(),
         Some("agent-path") => cmd_agent_path(),
         Some(other) => Err(format!("unknown command {other:?} (try --help)")),
     };
@@ -151,12 +164,12 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     }
 
     if let Some(text) = &fabric {
-        let id = json_string(text, "id").unwrap_or_else(|| "?".into());
-        let version = json_string(text, "version").unwrap_or_else(|| "?".into());
-        let name = json_string(text, "name").unwrap_or_else(|| "?".into());
+        let id = mcjolt::json_string(text, "id").unwrap_or_else(|| "?".into());
+        let version = mcjolt::json_string(text, "version").unwrap_or_else(|| "?".into());
+        let name = mcjolt::json_string(text, "name").unwrap_or_else(|| "?".into());
         println!("loader    : Fabric/Quilt (fabric.mod.json)");
         println!("mod       : {name} [{id}] {version}");
-        let mut mixins = json_string_array(text, "mixins");
+        let mut mixins = mcjolt::json_string_array(text, "mixins");
         mixins.sort();
         if !mixins.is_empty() {
             println!("mixins    : {}", mixins.join(", "));
@@ -179,41 +192,6 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     }
 
     Ok(())
-}
-
-/// First string value of a top-level-ish `"key": "value"` pair. Deliberately
-/// tiny: mod metadata is read for a summary, not validated as JSON.
-fn json_string(text: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = text.find(&needle)? + needle.len();
-    let rest = text[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-fn json_string_array(text: &str, key: &str) -> Vec<String> {
-    let needle = format!("\"{key}\"");
-    let Some(start) = text.find(&needle) else {
-        return Vec::new();
-    };
-    let Some(open) = text[start..].find('[') else {
-        return Vec::new();
-    };
-    let from = start + open;
-    let Some(close) = text[from..].find(']') else {
-        return Vec::new();
-    };
-    let body = &text[from + 1..from + close];
-    body.split(',')
-        .filter_map(|piece| {
-            let piece = piece.trim();
-            let piece = piece.strip_prefix('"')?;
-            let end = piece.find('"')?;
-            Some(piece[..end].to_string())
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -288,21 +266,155 @@ fn cmd_remap(args: &[String]) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 fn cmd_inject(args: &[String]) -> Result<(), String> {
-    let pid = flag(args, "--pid").ok_or("missing --pid <java process id>")?;
-    let lib = flag(args, "--lib").ok_or("missing --lib <agent library>")?;
+    let lib = flag(args, "--lib");
     let jcmd = flag(args, "--jcmd");
+    let jars = values(args, "--mods");
+    let forced_mods_dir = flag(args, "--mods-dir");
 
-    let report = mcjolt::attach(&pid, &lib, jcmd.as_deref())?;
+    let pid = match flag(args, "--pid") {
+        Some(pid) => Some(pid),
+        None => auto_pid()?,
+    };
 
-    println!(
-        "attach   : {} -> pid {pid} (via {} JVMTI.agent_load)",
-        report.library.display(),
-        report.jcmd
-    );
-    if !report.output.trim().is_empty() {
-        print!("{}", report.output);
+    if !jars.is_empty() {
+        let mods_dir = install_target(forced_mods_dir, pid.as_deref())?;
+        println!("mods dir : {}", mods_dir.display());
+        for jar in &jars {
+            let report = mcjolt::install_mod(Path::new(jar), &mods_dir)?;
+            let info = mcjolt::mod_info(Path::new(jar)).ok();
+            match info {
+                Some(info) => println!(
+                    "  + {} [{}] {} {} ({} mod, {} bytes{})",
+                    report.jar_name,
+                    info.id,
+                    info.version,
+                    info.loader,
+                    if info.loader == "plain jar" { "not a" } else { "a" },
+                    report.bytes,
+                    if report.replaced { ", replaced" } else { "" }
+                ),
+                None => println!(
+                    "  + {} -> {} ({} bytes{})",
+                    report.jar_name,
+                    report.destination.display(),
+                    report.bytes,
+                    if report.replaced { ", replaced" } else { "" }
+                ),
+            }
+        }
+        println!("note     : Fabric/Forge load mods at start-up, so restart the game");
     }
-    println!("attached : Agent_OnAttach ran inside the target JVM");
+
+    // With only --mods given there is nothing to attach; otherwise load the agent.
+    if lib.is_some() || jars.is_empty() {
+        let lib = match lib {
+            Some(lib) => lib,
+            None => mcjolt::agent_path()?.to_string_lossy().to_string(),
+        };
+        let pid = pid.ok_or("no running Java process found; start the game or pass --pid")?;
+        let report = mcjolt::attach(&pid, &lib, jcmd.as_deref())?;
+
+        println!(
+            "attach   : {} -> pid {pid} (via {} JVMTI.agent_load)",
+            report.library.display(),
+            report.jcmd
+        );
+        if !report.output.trim().is_empty() {
+            print!("{}", report.output);
+        }
+        println!("attached : Agent_OnAttach ran inside the target JVM");
+    }
+
+    Ok(())
+}
+
+/// Which Java process to work on when `--pid` was not given.
+fn auto_pid() -> Result<Option<String>, String> {
+    let jps = mcjolt::detect_java().map(|install| install.jps);
+    let processes = mcjolt::list_java_processes(jps.as_deref());
+
+    if processes.len() == 1 {
+        return Ok(Some(processes[0].pid.to_string()));
+    }
+    if processes.is_empty() {
+        return Ok(None);
+    }
+
+    // The game itself beats the launcher that started it, which beats anything else.
+    let best = processes
+        .iter()
+        .map(|process| process.game_score())
+        .max()
+        .unwrap_or(0);
+    let candidates: Vec<&mcjolt::JavaProcess> = processes
+        .iter()
+        .filter(|process| process.game_score() == best)
+        .collect();
+    if best > 0 && candidates.len() == 1 {
+        return Ok(Some(candidates[0].pid.to_string()));
+    }
+
+    let listing: Vec<String> = processes
+        .iter()
+        .map(|process| format!("  {}", process.label()))
+        .collect();
+    Err(format!(
+        "more than one Java process could be the game; pick one with --pid:\n{}",
+        listing.join("\n")
+    ))
+}
+
+/// The mods folder: explicit, else `<gameDir>/mods` of the process, else
+/// `%APPDATA%\\.minecraft\\mods`.
+fn install_target(explicit: Option<String>, pid: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        return Ok(PathBuf::from(dir));
+    }
+    let pid = pid.and_then(|pid| pid.trim().parse::<u32>().ok());
+    if let Some(pid) = pid {
+        if let Some(line) = mcjolt::process_command_line(pid, None) {
+            if let Some(dir) = mcjolt::mods_dir_for(&line) {
+                return Ok(dir);
+            }
+        }
+    }
+    let fallback = mcjolt::default_mods_dir().ok_or_else(|| {
+        String::from("could not work out the mods folder; pass --mods-dir <folder>")
+    })?;
+    eprintln!(
+        "note     : pid {} has no readable --gameDir; using the default {}",
+        pid.map(|pid| pid.to_string())
+            .unwrap_or_else(|| "(none)".into()),
+        fallback.display()
+    );
+    Ok(fallback)
+}
+
+fn cmd_java() -> Result<(), String> {
+    let installs = mcjolt::find_java_installations();
+    if installs.is_empty() {
+        println!("no JDK with jcmd found (set JAVA_HOME or put one on PATH)");
+        return Ok(());
+    }
+    for install in &installs {
+        println!("{}", install.label());
+        println!("            java: {}", install.java.display());
+        println!("            jcmd: {}", install.jcmd.display());
+    }
+    Ok(())
+}
+
+fn cmd_jvms() -> Result<(), String> {
+    let jps = mcjolt::detect_java().map(|install| install.jps);
+    let processes = mcjolt::list_java_processes(jps.as_deref());
+    if processes.is_empty() {
+        println!("no running Java process found");
+        return Ok(());
+    }
+    for process in &processes {
+        let marker = if process.looks_like_game() { "  (game)" } else { "" };
+        println!("{}{marker}", process.label());
+    }
     Ok(())
 }
 
@@ -321,4 +433,21 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+/// Every value after `name` up to the next switch (`--mods a.jar b.jar`).
+fn values(args: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        if arg != name {
+            continue;
+        }
+        for value in args.iter().skip(index + 1) {
+            if value.starts_with('-') {
+                break;
+            }
+            out.push(value.clone());
+        }
+    }
+    out
 }

@@ -13,7 +13,10 @@ Tło techniczne i uzasadnienie wyborów: [`docs/RESEARCH.md`](docs/RESEARCH.md).
 mcjolt inspect <mod.jar>
 mcjolt pack <mod.jar> -o <mod.dll> [--host <stub.dll>]
 mcjolt remap <in.jar> --mappings <map.tiny> --to <namespace> -o <out.jar>
-mcjolt inject --pid <pid> --lib <agent> [--jcmd <ścieżka do jcmd>]
+mcjolt java
+mcjolt jvms
+mcjolt inject [--pid <pid>] [--lib <agent>] [--mods <mod.jar> ...]
+              [--mods-dir <folder>] [--jcmd <jcmd>]
 mcjolt agent-path
 ```
 
@@ -30,11 +33,20 @@ mcjolt agent-path
   (nazwy klas, deskryptory, sygnatury) i nazwy wpisów `.class` w JAR-ze. Literały
   (`CONSTANT_String`) zostają nietknięte; jeśli `javac` współdzielił wpis UTF8 między
   nazwą klasy a literałem, wpis jest klonowany, żeby oba warunki były spełnione.
+- **java** / **jvms** — lista JDK-ów znalezionych na komputerze (najnowszy pierwszy,
+  z `java`/`jcmd`/`jps`) i lista działających procesów Javy (`jps -l`, a gdy go nie ma
+  — `tasklist`). To z nich `inject` wybiera, gdy nie podasz `--pid`.
 - **inject** — ładuje bibliotekę agenta do **działającej** JVM przez
   `jcmd <pid> JVMTI.agent_load <abs path>`. Żadnego `CreateRemoteThread`,
   `WriteProcessMemory` ani hookowania — tylko mechanizm, który JVM sam wystawia.
-- **agent-path** — wypisuje ścieżkę `mcjolt_agent.dll` (szuka obok exe i w `target/`,
-  można nadpisać zmienną `MCJOLT_AGENT`).
+  Bez `--pid` bierze jedyny proces Javy, a przy kilku — ten, który wygląda na grę
+  (`KnotClient`, `net.minecraft`, Forge…) przed launchererem (PrismLauncher, MultiMC).
+  Bez `--jcmd` próbuje kolejno wszystkie znalezione `jcmd` (gra nie musi chodzić na
+  najnowszym JDK-u). `--mods a.jar b.jar` kopiuje mody do folderu `mods` instancji:
+  `<--gameDir z linii komend procesu>/mods`, a gdy go nie ma —
+  `%APPDATA%\\.minecraft\\mods`. `--mods-dir` wskazuje folder wprost.
+- **agent-path** — wypisuje ścieżkę `mcjolt_agent.dll` (szuka obok exe, w `dist/`
+  i w `target/`, można nadpisać zmienną `MCJOLT_AGENT`).
 
 Agent (`crates/mcjolt-agent`, `cdylib`, zero zależności) implementuje `Agent_OnAttach`
 i `Agent_OnLoad`: ustawia property systemową `mcjolt.agent` i dopisuje log do
@@ -61,10 +73,29 @@ konwertery są widoczne naraz, obok siebie:
 3. namespace wybierasz z listy (domyślnie ostatni, np. `named`),
 4. **Remap jar** — wynik to `mod-namespace.jar` obok wejściowego (**Save as…** zmienia).
 
-Na dole okna jest też PID + **Attach agent** — to samo co `mcjolt inject`, szuka
-`mcjolt_agent.dll` obok exe (albo `MCJOLT_AGENT`). Okienko to czysty Win32 bez żadnych
-crate'ów GUI, więc buduje się tym samym toolchainem co CLI; ma biały blat, własne
-fonty Segoe UI i sekcje w ramkach, żeby dało się czytać bez lupy.
+**3. Inject into the running game** (pełna szerokość, pod logiem)
+
+1. **Java** i **Process** wypełniają się same przy starcie okna (i po **Refresh**):
+   lista JDK-ów z `jcmd` oraz lista działających JVM-ów z PID-em i klasą główną;
+   jeśli któraś wygląda na grę, jest wybrana od razu. Nie trzeba wpisywać PID-u.
+2. **Agent DLL** — domyślnie `mcjolt_agent.dll` znaleziony obok exe; **Browse…**
+   pozwala wskazać dowolną bibliotekę (dowolny agent JVMTI).
+3. **Mods folder** — uzupełnia się z `--gameDir` wybranego procesu, można wskazać
+   inny przyciskiem (prawdziwy wybór folderu, nie pliku).
+4. **Add jars…** — jeden dialog z wielokrotnym wyborem: Sodium + Mod Menu +
+   Fabric API naraz (Ctrl/Shift). Lista pokazuje, co zostanie wstrzyknięte.
+5. **Inject mods** — kopiuje jar-y do folderu `mods` i w logu pokazuje, co to za
+   mod (`fabric.mod.json`: id, wersja, loader). **Attach agent** — ładuje wybraną
+   DLL do wybranego procesu przez `jcmd JVMTI.agent_load`.
+
+Fabric/Forge czytają folder `mods` przy starcie, więc po „Inject mods” grę trzeba
+zrestartować — to jedyna droga, żeby mody takie jak Sodium czy Fabric API naprawdę
+działały (loader aplikuje ich mixiny w trakcie ładowania klas, czego nie da się
+zrobić w już uruchomionej JVM).
+
+Okienko to czysty Win32 bez żadnych crate'ów GUI, więc buduje się tym samym
+toolchainem co CLI; ma biały blat, własne fonty Segoe UI i sekcje w ramkach, żeby
+dało się czytać bez lupy.
 
 Sam `mcjolt.exe` uruchomiony bez argumentów wypisuje pomoc i czeka na Enter zamiast
 zamykać okno po pół sekundy.
@@ -104,10 +135,17 @@ i `MCJOLT_AGENT`.
 ./target/release/mcjolt.exe remap example-mod.jar \
     --mappings mappings.tiny --to named -o example-mod-named.jar
 
-# 4. Podłącz agenta do działającej gry (PID z menedżera zadań / jps)
-./target/release/mcjolt.exe agent-path
-./target/release/mcjolt.exe inject --pid 12345 --lib target/release/mcjolt_agent.dll
-#    ... albo bez mcjolt:
+# 4. Co tu w ogóle chodzi? (JDK-i i procesy Javy)
+./target/release/mcjolt.exe java
+./target/release/mcjolt.exe jvms
+
+# 5. Podłącz agenta — bez PID-u: sam znajdzie grę i pasujący jcmd
+./target/release/mcjolt.exe inject
+
+# 6. Wrzuć mody do folderu mods instancji (gameDir z linii komend procesu)
+./target/release/mcjolt.exe inject --mods sodium.jar modmenu.jar fabric-api.jar
+
+#    ... albo wprost, bez mcjolt:
 jcmd 12345 JVMTI.agent_load C:\abs\path\mcjolt_agent.dll
 ```
 
@@ -125,6 +163,11 @@ powinien pochodzić z tego samego JDK co gra (Minecraft 1.20.5+ = Java 21).
   wpis UTF8 powyżej 65535 bajtów jest błędem — w praktyce nieosiągalne.
 - Agent nie jest odpinany: JVMTI nie ma „unload", a `Agent_OnUnload` woła się tylko
   przy zamykaniu JVM.
+- „Inject mods” to **instalacja do folderu `mods`** instancji (plus opcjonalne
+  podłączenie agenta), nie ładowanie moda do już działającej gry: mody Fabric
+  potrzebują loadera i jego mixinów przy starcie. Po wstrzyknięciu restart gry.
+- Folder `mods` jest czytany z `--gameDir` procesu; gdy gra go nie podaje, używany
+  jest `%APPDATA%\\.minecraft\\mods` (wtedy lepiej wskazać folder ręcznie).
 - `pack` daje DLL-**kontener**: JAR siedzi w niej jako dane i wychodzi przez
   `mcjolt_extract_*`. To jeszcze nie translacja Javy na kod natywny — mod nadal
   potrzebuje JVM (i loadera, np. Fabric), żeby się uruchomić.
@@ -146,5 +189,19 @@ modzie dał 254141-bajtową DLL; `LoadLibraryW` + `GetProcAddress` zwróciły
 `ABI=1`, `HAS_PAYLOAD=1`, `SIZE=2202`, `NAME=testmod.jar`, a
 `mcjolt_extract_wide` zapisał JAR identyczny z wejściowym (ten sam SHA-256).
 
-Nie testowano na prawdziwej instancji Minecrafta ani na prawdziwych mapowaniach
-Yarn/intermediary — tylko na syntetycznym JAR-ze i JDK 21.
+Injector (nowe): na JDK 21, przy działających równocześnie PrismLauncherze i procesie
+z klasą `net.minecraft.client.main.Main --gameDir …`:
+
+- `mcjolt java` znalazł trzy JDK-i (21.0.12, 17.0.19, 17.0.18), `mcjolt jvms`
+  wypisał cztery procesy Javy i oznaczył grę.
+- `mcjolt inject` **bez `--pid` i bez `--jcmd`** wybrał proces gry (a nie launcher),
+  sam wziął `jcmd` z JDK 21 i dostał `return code: 0`; gra wypisała
+  `mcjolt.agent=attached`.
+- `mcjolt inject --mods tmp/testmod.jar` wyliczył `<--gameDir>/mods`, skopiował jar
+  i odczytał z niego `mcjolt-testmod 1.0.0, fabric`.
+- `dist/mcjolt.exe pack` znajduje `mcjolt_payload_host.dll` leżący obok exe.
+
+Okienko (`mcjolt-gui.exe`) uruchamia się i żyje (5 s, brak crasha), ale **nie było
+klikane** — układ nowej sekcji Inject i działanie przycisków nie są sprawdzone
+wzrokowo. Nie testowano też na prawdziwej instancji Minecrafta ani na prawdziwych
+mapowaniach Yarn/intermediary — tylko na syntetycznym JAR-ze i JDK 21.

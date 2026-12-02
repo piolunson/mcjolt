@@ -397,6 +397,21 @@ fn remap_utf8(text: &str, map: &HashMap<String, String>) -> Option<String> {
 
 /// Load a JVMTI agent into a running JVM through `jcmd <pid> JVMTI.agent_load`.
 pub fn attach(pid: &str, lib: &str, jcmd: Option<&str>) -> Result<AttachReport, String> {
+    attach_ex(pid, lib, None, jcmd)
+}
+
+/// `attach` with agent options: everything after the library path on the `jcmd`
+/// line reaches `Agent_OnAttach(vm, options, reserved)`.
+///
+/// `jcmd` comes from the JDK that runs the game; when the caller does not say
+/// which one, every JDK found on this machine is tried in turn (newest first)
+/// before falling back to plain `jcmd` from `PATH`.
+pub fn attach_ex(
+    pid: &str,
+    lib: &str,
+    options: Option<&str>,
+    jcmd: Option<&str>,
+) -> Result<AttachReport, String> {
     let pid = pid.trim();
     if pid.is_empty() {
         return Err("missing PID (jps or the task manager shows the java process id)".into());
@@ -410,34 +425,598 @@ pub fn attach(pid: &str, lib: &str, jcmd: Option<&str>) -> Result<AttachReport, 
         return Err(format!("agent library not found: {}", library.display()));
     }
 
-    let jcmd = jcmd
-        .map(|value| value.to_string())
-        .or_else(|| env::var("JCMD").ok())
-        .unwrap_or_else(|| "jcmd".to_string());
+    let mut tried: Vec<String> = Vec::new();
+    let mut said: Option<String> = None;
 
-    let output = Command::new(&jcmd)
-        .arg(pid)
-        .arg("JVMTI.agent_load")
-        .arg(&library)
-        .output()
-        .map_err(|e| format!("run {jcmd}: {e} (is a JDK on PATH, or pass --jcmd?)"))?;
+    for candidate in jcmd_candidates(jcmd) {
+        let mut command = Command::new(&candidate);
+        command.arg(pid).arg("JVMTI.agent_load").arg(&library);
+        if let Some(options) = options.filter(|value| !value.trim().is_empty()) {
+            command.arg(options);
+        }
 
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
+        let output = match command.output() {
+            Ok(output) => output,
+            Err(err) => {
+                tried.push(format!("{} ({err})", candidate.display()));
+                continue;
+            }
+        };
 
-    if !output.status.success() {
-        return Err(format!(
-            "{jcmd} exited with {}; check that the PID is a Java process, that jcmd comes from the same JDK \
-             as the game, and that the agent architecture matches the JVM",
-            output.status
-        ));
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        if output.status.success() {
+            return Ok(AttachReport {
+                library,
+                jcmd: candidate.display().to_string(),
+                output: text,
+            });
+        }
+
+        tried.push(format!("{} (exited with {})", candidate.display(), output.status));
+        if said.is_none() && !text.trim().is_empty() {
+            said = Some(text.trim_end().to_string());
+        }
     }
 
-    Ok(AttachReport {
-        library,
+    let mut message = format!(
+        "could not attach to pid {pid}; tried:\n  {}\n\
+         check that the PID is a Java process, that the JDK matches the one running the game \
+         and that the agent architecture matches the JVM (64-bit JVM -> 64-bit DLL)",
+        tried.join("\n  ")
+    );
+    if let Some(text) = said {
+        message.push_str(&format!("\njcmd said:\n{text}"));
+    }
+    Err(message)
+}
+
+fn jcmd_candidates(explicit: Option<&str>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Some(path) = explicit {
+        push_unique(&mut out, PathBuf::from(path));
+    }
+    if let Some(path) = env::var_os("JCMD") {
+        push_unique(&mut out, PathBuf::from(path));
+    }
+    for install in find_java_installations() {
+        push_unique(&mut out, install.jcmd);
+    }
+    push_unique(&mut out, PathBuf::from("jcmd"));
+    out
+}
+
+fn push_unique(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if !out.iter().any(|existing| existing == &path) {
+        out.push(path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Java discovery and running JVMs
+// ---------------------------------------------------------------------------
+
+/// One JDK found on this machine, with the tools needed to inspect and attach.
+#[derive(Clone, Debug)]
+pub struct JavaInstall {
+    pub home: PathBuf,
+    pub version: String,
+    pub java: PathBuf,
+    pub jcmd: PathBuf,
+    pub jps: PathBuf,
+}
+
+impl JavaInstall {
+    pub fn label(&self) -> String {
+        format!("Java {}  —  {}", self.version, self.home.display())
+    }
+}
+
+/// One running Java process (`jps -l`, or the task list when jps is missing).
+#[derive(Clone, Debug)]
+pub struct JavaProcess {
+    pub pid: u32,
+    /// Main class, jar or `?` when the JVM did not say.
+    pub main: String,
+}
+
+impl JavaProcess {
+    pub fn label(&self) -> String {
+        format!("{}  —  {}", self.pid, self.main)
+    }
+
+    /// How much this looks like the game itself: `2` for a Minecraft JVM, `1` for
+    /// a launcher that runs Java (PrismLauncher, MultiMC, …), `0` otherwise.
+    pub fn game_score(&self) -> u8 {
+        let main = self.main.to_ascii_lowercase();
+        const GAME: [&str; 6] = [
+            "knotclient",
+            "knotserver",
+            "net.minecraft",
+            "minecraft",
+            "launchwrapper",
+            "forge",
+        ];
+        const LAUNCHER: [&str; 8] = [
+            "prismlauncher",
+            "multimc",
+            "gdlauncher",
+            "atlauncher",
+            "curseforge",
+            "modrinth",
+            "bootstraplauncher",
+            "technic",
+        ];
+        if GAME.iter().any(|needle| main.contains(needle)) {
+            2
+        } else if LAUNCHER.iter().any(|needle| main.contains(needle)) {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Whether this is the game or the launcher that started it.
+    pub fn looks_like_game(&self) -> bool {
+        self.game_score() > 0
+    }
+}
+
+fn exe_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Every JDK on this machine that can run `jcmd`, newest first.
+pub fn find_java_installations() -> Vec<JavaInstall> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+
+    for key in ["MCJOLT_JAVA_HOME", "JAVA_HOME"] {
+        if let Some(value) = env::var_os(key) {
+            homes.push(PathBuf::from(value));
+        }
+    }
+
+    // `PATH` entries that contain javac are `<home>/bin` directories.
+    if let Some(path) = env::var_os("PATH") {
+        for entry in env::split_paths(&path) {
+            if entry.join(exe_name("javac")).is_file() {
+                homes.push(entry.clone());
+                if let Some(parent) = entry.parent() {
+                    homes.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+
+    for root in java_install_roots() {
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                homes.push(entry.path());
+            }
+        }
+    }
+
+    let mut installs: Vec<JavaInstall> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for home in homes {
+        let Some(install) = describe_java_home(&home) else {
+            continue;
+        };
+        let key = install.home.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            installs.push(install);
+        }
+    }
+
+    installs.sort_by(|left, right| version_key(right).cmp(&version_key(left)));
+    installs
+}
+
+/// The JDK mcjolt should use by default (newest with `jcmd`).
+pub fn detect_java() -> Option<JavaInstall> {
+    find_java_installations().into_iter().next()
+}
+
+fn java_install_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut bases: Vec<PathBuf> = Vec::new();
+    for key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(value) = env::var_os(key) {
+            bases.push(PathBuf::from(value));
+        }
+    }
+    if let Some(value) = env::var_os("LOCALAPPDATA") {
+        bases.push(PathBuf::from(value).join("Programs"));
+    }
+
+    for base in bases {
+        for vendor in [
+            "Java",
+            "Eclipse Adoptium",
+            "AdoptOpenJDK",
+            "Microsoft",
+            "Zulu",
+            "Amazon Corretto",
+            "BellSoft",
+            "Semeru",
+            "Eclipse Foundation",
+            "JetBrains",
+        ] {
+            let root = base.join(vendor);
+            if root.is_dir() {
+                roots.push(root);
+            }
+        }
+    }
+    roots
+}
+
+/// Read `<home>/release` for the version, and require `java` + `jcmd`.
+fn describe_java_home(candidate: &Path) -> Option<JavaInstall> {
+    let home = if candidate.join(exe_name("jcmd")).is_file() {
+        candidate.to_path_buf()
+    } else if candidate.file_name().is_some_and(|name| name == "bin") {
+        candidate.parent()?.to_path_buf()
+    } else {
+        candidate.to_path_buf()
+    };
+
+    let java = home.join("bin").join(exe_name("java"));
+    let jcmd = home.join("bin").join(exe_name("jcmd"));
+    let jps = home.join("bin").join(exe_name("jps"));
+    if !java.is_file() || !jcmd.is_file() {
+        return None;
+    }
+
+    Some(JavaInstall {
+        version: read_java_version(&home, &java),
+        home,
+        java,
         jcmd,
-        output: text,
+        jps,
     })
+}
+
+fn read_java_version(home: &Path, java: &Path) -> String {
+    if let Ok(text) = fs::read_to_string(home.join("release")) {
+        if let Some(value) = text
+            .lines()
+            .find_map(|line| line.strip_prefix("JAVA_VERSION="))
+        {
+            return value.trim_matches('"').to_string();
+        }
+    }
+    // No `release` file (rare): ask the JVM itself.
+    let output = Command::new(java).arg("-version").output();
+    let Ok(output) = output else {
+        return "?".into();
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.split('"').nth(1).unwrap_or("?").to_string()
+}
+
+fn version_key(install: &JavaInstall) -> Vec<u32> {
+    install
+        .version
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter(|piece| !piece.is_empty())
+        .map(|piece| piece.parse().unwrap_or(0))
+        .collect()
+}
+
+/// Running Java processes, best effort: `jps -l` first, task list otherwise.
+pub fn list_java_processes(jps: Option<&Path>) -> Vec<JavaProcess> {
+    let mut processes: Vec<JavaProcess> = Vec::new();
+
+    if let Some(jps) = jps {
+        if let Ok(output) = Command::new(jps).arg("-l").output() {
+            if output.status.success() {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    let mut parts = line.split_whitespace();
+                    let Some(pid) = parts.next().and_then(|piece| piece.parse::<u32>().ok()) else {
+                        continue;
+                    };
+                    let main = parts.next().unwrap_or("?").to_string();
+                    // `jps` lists itself (`jdk.jcmd/sun.tools.jps.Jps`).
+                    if main.to_ascii_lowercase().contains("jps") || main == "--" {
+                        continue;
+                    }
+                    processes.push(JavaProcess { pid, main });
+                }
+            }
+        }
+    }
+
+    if processes.is_empty() {
+        processes = tasklist_java_processes();
+    }
+
+    processes.sort_by_key(|process| process.pid);
+    processes
+}
+
+fn tasklist_java_processes() -> Vec<JavaProcess> {
+    let mut processes: Vec<JavaProcess> = Vec::new();
+    for image in ["java.exe", "javaw.exe"] {
+        let Ok(output) = Command::new("tasklist")
+            .args(["/FI", &format!("IMAGENAME eq {image}"), "/FO", "CSV", "/NH"])
+            .output()
+        else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let fields: Vec<&str> = line.split("\",\"").collect();
+            if fields.len() < 2 {
+                continue;
+            }
+            let pid = fields[1].trim_matches('"').trim();
+            if let Ok(pid) = pid.parse::<u32>() {
+                if processes.iter().all(|existing| existing.pid != pid) {
+                    processes.push(JavaProcess {
+                        pid,
+                        main: format!("({image}, main class unknown)"),
+                    });
+                }
+            }
+        }
+    }
+    processes
+}
+
+/// Full command line of a running JVM (`jcmd <pid> VM.command_line`).
+pub fn command_line(jcmd: &Path, pid: u32) -> Option<String> {
+    let output = Command::new(jcmd)
+        .arg(pid.to_string())
+        .arg("VM.command_line")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    // JDK 21 prints a `java_command:` line; some builds use `VM.command_line=`.
+    text.lines()
+        .find_map(|line| {
+            line.strip_prefix("VM.command_line=")
+                .or_else(|| line.strip_prefix("java_command:"))
+                .map(|rest| rest.trim().to_string())
+        })
+        .filter(|line| !line.is_empty())
+}
+
+/// `command_line` with every jcmd on this machine tried in turn (the JDK that
+/// runs the game is not necessarily the newest one installed).
+pub fn process_command_line(pid: u32, jcmd: Option<&Path>) -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = jcmd {
+        push_unique(&mut candidates, path.to_path_buf());
+    }
+    for install in find_java_installations() {
+        push_unique(&mut candidates, install.jcmd);
+    }
+    push_unique(&mut candidates, PathBuf::from("jcmd"));
+
+    for candidate in candidates {
+        if let Some(line) = command_line(&candidate, pid) {
+            return Some(line);
+        }
+    }
+    None
+}
+
+/// `--gameDir` from a Minecraft command line (falling back to `-Duser.dir`).
+pub fn game_dir_from(command_line: &str) -> Option<PathBuf> {
+    let args = split_args(command_line);
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--gameDir" {
+            if let Some(value) = args.get(index + 1) {
+                if !value.is_empty() {
+                    return Some(PathBuf::from(value));
+                }
+            }
+        }
+    }
+    args.iter().find_map(|arg| {
+        arg.strip_prefix("-Duser.dir=")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+/// `<gameDir>/mods` for a Minecraft command line.
+pub fn mods_dir_for(command_line: &str) -> Option<PathBuf> {
+    game_dir_from(command_line).map(|dir| dir.join("mods"))
+}
+
+/// `%APPDATA%\.minecraft\mods` — where the vanilla/Fabric launcher puts mods.
+pub fn default_mods_dir() -> Option<PathBuf> {
+    env::var_os("APPDATA").map(|base| PathBuf::from(base).join(".minecraft").join("mods"))
+}
+
+fn split_args(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// installing mods into a mods folder
+// ---------------------------------------------------------------------------
+
+/// What a jar says about itself (`fabric.mod.json` / `mods.toml`).
+pub struct ModInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// `fabric`, `forge/neoforge` or `plain jar`.
+    pub loader: String,
+    pub size: u64,
+}
+
+pub fn mod_info(jar: &Path) -> Result<ModInfo, String> {
+    let size = fs::metadata(jar)
+        .map_err(|e| format!("stat {}: {e}", jar.display()))?
+        .len();
+    let file = File::open(jar).map_err(|e| format!("open {}: {e}", jar.display()))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|e| format!("read jar {}: {e}", jar.display()))?;
+
+    let mut info = ModInfo {
+        id: "?".into(),
+        name: "?".into(),
+        version: "?".into(),
+        loader: "plain jar".into(),
+        size,
+    };
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("entry {i}: {e}"))?;
+        let name = entry.name().to_string();
+        match name.as_str() {
+            "fabric.mod.json" => {
+                let mut text = String::new();
+                if entry.read_to_string(&mut text).is_ok() {
+                    info.loader = "fabric".into();
+                    info.id = json_string(&text, "id").unwrap_or_else(|| "?".into());
+                    info.name = json_string(&text, "name").unwrap_or_else(|| info.id.clone());
+                    info.version = json_string(&text, "version").unwrap_or_else(|| "?".into());
+                }
+            }
+            "META-INF/mods.toml" | "META-INF/neoforge.mods.toml" => {
+                info.loader = "forge/neoforge".into();
+                if info.id == "?" {
+                    let mut text = String::new();
+                    if entry.read_to_string(&mut text).is_ok() {
+                        info.id = toml_value(&text, "modId").unwrap_or_else(|| info.id.clone());
+                        info.name = toml_value(&text, "displayName").unwrap_or_else(|| info.name.clone());
+                        info.version = toml_value(&text, "version").unwrap_or_else(|| info.version.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(info)
+}
+
+fn toml_value(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix(key)?.trim_start();
+        let rest = rest.strip_prefix('=')?.trim();
+        let value = rest.trim_matches('"').trim_matches('\'');
+        if value.is_empty() || value == "[$]{file.jarVersion}" {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    })
+}
+
+/// Result of copying one jar into a mods folder.
+pub struct InstallReport {
+    pub jar_name: String,
+    pub destination: PathBuf,
+    pub bytes: u64,
+    /// An older file of the same name was already there.
+    pub replaced: bool,
+}
+
+/// Copy `jar` into `mods_dir`, creating the folder when needed.
+pub fn install_mod(jar: &Path, mods_dir: &Path) -> Result<InstallReport, String> {
+    let jar_name = jar
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .ok_or_else(|| format!("{} has no file name", jar.display()))?;
+    if !jar_name.to_ascii_lowercase().ends_with(".jar") {
+        return Err(format!("{jar_name} is not a .jar file"));
+    }
+
+    let mut head = [0u8; 2];
+    {
+        let mut file = File::open(jar).map_err(|e| format!("open {}: {e}", jar.display()))?;
+        file.read_exact(&mut head)
+            .map_err(|e| format!("read {}: {e}", jar.display()))?;
+    }
+    if &head != b"PK" {
+        return Err(format!("{jar_name} is not a jar/zip file (no PK header)"));
+    }
+
+    fs::create_dir_all(mods_dir)
+        .map_err(|e| format!("create {}: {e}", mods_dir.display()))?;
+    let destination = mods_dir.join(&jar_name);
+    let replaced = destination.is_file();
+    fs::copy(jar, &destination)
+        .map_err(|e| format!("copy to {}: {e}", destination.display()))?;
+    let bytes = fs::metadata(&destination).map(|meta| meta.len()).unwrap_or(0);
+
+    Ok(InstallReport {
+        jar_name,
+        destination,
+        bytes,
+        replaced,
+    })
+}
+
+/// First string value of a `"key": "value"` pair. Deliberately tiny: mod
+/// metadata is read for a summary, not validated as JSON.
+pub fn json_string(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = text[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Every string of a `"key": [ "a", "b" ]` array.
+pub fn json_string_array(text: &str, key: &str) -> Vec<String> {
+    let needle = format!("\"{key}\"");
+    let Some(start) = text.find(&needle) else {
+        return Vec::new();
+    };
+    let Some(open) = text[start..].find('[') else {
+        return Vec::new();
+    };
+    let from = start + open;
+    let Some(close) = text[from..].find(']') else {
+        return Vec::new();
+    };
+    text[from + 1..from + close]
+        .split(',')
+        .filter_map(|piece| {
+            let piece = piece.trim().strip_prefix('"')?;
+            let end = piece.find('"')?;
+            Some(piece[..end].to_string())
+        })
+        .collect()
 }
 
 /// Path of the built agent library, looked up next to the exe and in `target/`.
@@ -447,7 +1026,8 @@ pub fn agent_path() -> Result<PathBuf, String> {
     }
     find_beside(agent_file_name()).map_err(|_| {
         format!(
-            "{} not found; build it with `cargo build --release -p mcjolt-agent`",
+            "{} not found; put it next to the exe (dist/) or set MCJOLT_AGENT. \
+             Rebuild it with `cargo build --release -p mcjolt-agent`",
             agent_file_name()
         )
     })
@@ -460,7 +1040,8 @@ pub fn payload_host_path() -> Result<PathBuf, String> {
     }
     find_beside(payload_host_file_name()).map_err(|_| {
         format!(
-            "{} not found; build it with `cargo build --release -p mcjolt-jarhost`",
+            "{} not found; put it next to the exe (both live in dist/), pick it in the window \
+             or set MCJOLT_HOST. Rebuild it with `cargo build --release -p mcjolt-jarhost`",
             payload_host_file_name()
         )
     })
@@ -485,6 +1066,7 @@ fn find_beside(file_name: &str) -> Result<PathBuf, String> {
     while let Some(current) = dir {
         let candidates = [
             current.join(file_name),
+            current.join("dist").join(file_name),
             current.join("target").join("release").join(file_name),
             current.join("target").join("debug").join(file_name),
         ];
