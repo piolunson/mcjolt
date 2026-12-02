@@ -1,0 +1,13 @@
+[package]
+name = "mcjolt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Inspect, remap and attach a JVMTI agent to Minecraft mods"
+
+[[bin]]
+name = "mcjolt"
+path = "src/main.rs"
+
+[dependencies]
+zip = "2"
