@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -445,9 +445,41 @@ pub fn agent_path() -> Result<PathBuf, String> {
     if let Some(path) = env::var_os("MCJOLT_AGENT") {
         return Ok(PathBuf::from(path));
     }
+    find_beside(agent_file_name()).map_err(|_| {
+        format!(
+            "{} not found; build it with `cargo build --release -p mcjolt-agent`",
+            agent_file_name()
+        )
+    })
+}
 
+/// Path of the stub DLL that `pack_jar` turns into a jar-carrying DLL.
+pub fn payload_host_path() -> Result<PathBuf, String> {
+    if let Some(path) = env::var_os("MCJOLT_HOST") {
+        return Ok(PathBuf::from(path));
+    }
+    find_beside(payload_host_file_name()).map_err(|_| {
+        format!(
+            "{} not found; build it with `cargo build --release -p mcjolt-jarhost`",
+            payload_host_file_name()
+        )
+    })
+}
+
+pub fn payload_host_file_name() -> &'static str {
+    if cfg!(windows) {
+        "mcjolt_payload_host.dll"
+    } else if cfg!(target_os = "macos") {
+        "libmcjolt_payload_host.dylib"
+    } else {
+        "libmcjolt_payload_host.so"
+    }
+}
+
+/// Look for `file_name` next to the running exe, then in `target/release` and
+/// `target/debug` of the directories above it (works from a cargo build tree).
+fn find_beside(file_name: &str) -> Result<PathBuf, String> {
     let exe = env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-    let file_name = agent_file_name();
     let mut dir = exe.parent().map(Path::to_path_buf);
 
     while let Some(current) = dir {
@@ -464,9 +496,7 @@ pub fn agent_path() -> Result<PathBuf, String> {
         dir = current.parent().map(Path::to_path_buf);
     }
 
-    Err(format!(
-        "{file_name} not found; build it with `cargo build --release -p mcjolt-agent`"
-    ))
+    Err(format!("{file_name} not found"))
 }
 
 pub fn agent_file_name() -> &'static str {
@@ -477,6 +507,88 @@ pub fn agent_file_name() -> &'static str {
     } else {
         "libmcjolt_agent.so"
     }
+}
+
+// ---------------------------------------------------------------------------
+// jar -> DLL packaging
+// ---------------------------------------------------------------------------
+
+/// Trailer of a packed DLL, read from the end of the file by the payload host.
+/// Layout: `abi u32 | jar_len u64 | name_len u32 | "MCJOLTD1"`.
+pub const PAYLOAD_MAGIC: &[u8; 8] = b"MCJOLTD1";
+pub const PAYLOAD_FOOTER_LEN: usize = 24;
+pub const PAYLOAD_ABI: u32 = 1;
+
+/// Result of embedding a jar inside the stub DLL.
+pub struct PackReport {
+    pub host: PathBuf,
+    pub output: PathBuf,
+    pub jar_name: String,
+    pub jar_size: u64,
+    pub dll_size: u64,
+}
+
+/// Build `<out>` as the payload host DLL plus the jar bytes and a footer.
+///
+/// The result is a normal, loadable 64-bit DLL: `LoadLibrary` + `GetProcAddress`
+/// expose `mcjolt_payload_size`, `mcjolt_payload_ptr`, `mcjolt_extract_wide`, and
+/// friends, so the jar can be read or written back out from native code.
+pub fn pack_jar(jar: &Path, out: &Path, host: Option<&Path>) -> Result<PackReport, String> {
+    let host_path = match host {
+        Some(path) => path.to_path_buf(),
+        None => payload_host_path()?,
+    };
+    if !host_path.is_file() {
+        return Err(format!("payload host not found: {}", host_path.display()));
+    }
+    if jar == out {
+        return Err("output DLL must be a different file than the jar".into());
+    }
+    if host_path == out {
+        return Err("output DLL must not overwrite the payload host".into());
+    }
+
+    let jar_bytes = fs::read(jar).map_err(|e| format!("read {}: {e}", jar.display()))?;
+    if jar_bytes.len() < 22 || &jar_bytes[0..2] != b"PK" {
+        return Err(format!(
+            "{} is not a jar/zip file (no PK header)",
+            jar.display()
+        ));
+    }
+    let jar_name = jar
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "payload.jar".into());
+
+    fs::copy(&host_path, out).map_err(|e| format!("create {}: {e}", out.display()))?;
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(out)
+        .map_err(|e| format!("open {} for append: {e}", out.display()))?;
+    file.write_all(&jar_bytes)
+        .map_err(|e| format!("write {}: {e}", out.display()))?;
+    file.write_all(jar_name.as_bytes())
+        .map_err(|e| format!("write {}: {e}", out.display()))?;
+
+    let mut footer = [0u8; PAYLOAD_FOOTER_LEN];
+    footer[0..4].copy_from_slice(&PAYLOAD_ABI.to_le_bytes());
+    footer[4..12].copy_from_slice(&(jar_bytes.len() as u64).to_le_bytes());
+    footer[12..16].copy_from_slice(&(jar_name.len() as u32).to_le_bytes());
+    footer[16..24].copy_from_slice(PAYLOAD_MAGIC);
+    file.write_all(&footer)
+        .map_err(|e| format!("write {}: {e}", out.display()))?;
+    file.flush()
+        .map_err(|e| format!("flush {}: {e}", out.display()))?;
+    drop(file);
+
+    let dll_size = fs::metadata(out).map(|meta| meta.len()).unwrap_or(0);
+    Ok(PackReport {
+        host: host_path,
+        output: out.to_path_buf(),
+        jar_name,
+        jar_size: jar_bytes.len() as u64,
+        dll_size,
+    })
 }
 
 fn absolute(path: &str) -> Result<PathBuf, String> {

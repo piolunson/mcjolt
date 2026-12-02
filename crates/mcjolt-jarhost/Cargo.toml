@@ -1,0 +1,12 @@
+[package]
+name = "mcjolt-jarhost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native host that carries a jar as a payload inside a 64-bit DLL"
+
+[lib]
+name = "mcjolt_payload_host"
+crate-type = ["cdylib"]
+
+[dependencies]

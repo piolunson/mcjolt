@@ -27,13 +27,21 @@ mcjolt — inspect, remap and attach to Minecraft mods
 
 USAGE:
   mcjolt inspect <mod.jar>
+  mcjolt pack <mod.jar> -o <mod.dll> [--host <stub.dll>]
   mcjolt remap <in.jar> --mappings <map.tiny> --to <namespace> -o <out.jar>
   mcjolt inject --pid <pid> --lib <agent library> [--jcmd <path to jcmd>]
   mcjolt agent-path
 
 GUI
-  Double-click mcjolt-gui.exe (it sits next to mcjolt.exe) to pick the jar and the
-  mappings file in a window instead of typing this command.
+  Double-click mcjolt-gui.exe (it sits next to mcjolt.exe) for both converters in
+  one window: jar -> DLL, and Tiny v2 namespace remapping.
+
+PACKING (jar -> DLL)
+  Writes a normal 64-bit DLL: the stub mcjolt_payload_host.dll with the jar and a
+  footer appended. LoadLibrary + GetProcAddress expose mcjolt_abi_version,
+  mcjolt_payload_size, mcjolt_payload_ptr, mcjolt_payload_name,
+  mcjolt_extract_wide and mcjolt_extract_beside, so native code can read the jar or
+  write it back out. The DLL is not a JVM and does not run the jar by itself.
 
 REMAPPING
   <map.tiny> is a Tiny v2 file (tiny\\t2\\t0\\t<ns>\\t<ns>...). The first namespace
@@ -61,6 +69,7 @@ fn main() {
             return;
         }
         Some("inspect") => cmd_inspect(&args[1..]),
+        Some("pack") | Some("jar2dll") => cmd_pack(&args[1..]),
         Some("remap") => cmd_remap(&args[1..]),
         Some("inject") => cmd_inject(&args[1..]),
         Some("agent-path") => cmd_agent_path(),
@@ -205,6 +214,40 @@ fn json_string_array(text: &str, key: &str) -> Vec<String> {
             Some(piece[..end].to_string())
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// pack (jar -> DLL)
+// ---------------------------------------------------------------------------
+
+fn cmd_pack(args: &[String]) -> Result<(), String> {
+    let input = match args.iter().find(|a| !a.starts_with('-')) {
+        Some(p) => p.clone(),
+        None => return Err("usage: mcjolt pack <mod.jar> -o <mod.dll>".into()),
+    };
+    let out = flag(args, "-o")
+        .or_else(|| flag(args, "--out"))
+        .ok_or("missing -o <mod.dll>")?;
+    let host = flag(args, "--host");
+
+    let report = mcjolt::pack_jar(
+        Path::new(&input),
+        Path::new(&out),
+        host.as_deref().map(Path::new),
+    )?;
+
+    println!("host     : {}", report.host.display());
+    println!(
+        "jar      : {} ({} bytes embedded as {})",
+        input, report.jar_size, report.jar_name
+    );
+    println!(
+        "written  : {} ({} bytes)",
+        report.output.display(),
+        report.dll_size
+    );
+    println!("exports  : mcjolt_payload_size, mcjolt_payload_ptr, mcjolt_extract_wide, mcjolt_extract_beside");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
