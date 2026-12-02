@@ -1,8 +1,8 @@
 # mcjolt
 
-Narzędzie CLI (Rust) do pracy z modami Minecrafta **po stronie JVM**: podgląd zawartości
+Narzędzie (Rust) do pracy z modami Minecrafta **po stronie JVM**: podgląd zawartości
 JAR-a, remapping przestrzeni nazw („konwersja" moda) i ładowanie agenta JVMTI do
-działającego procesu gry.
+działającego procesu gry. Jest wersja CLI (`mcjolt.exe`) i okienko (`mcjolt-gui.exe`).
 
 Tło techniczne i uzasadnienie wyborów: [`docs/RESEARCH.md`](docs/RESEARCH.md).
 
@@ -33,6 +33,24 @@ i `Agent_OnLoad`: ustawia property systemową `mcjolt.agent` i dopisuje log do
 stają się wartością property, np.
 `jcmd <pid> JVMTI.agent_load C:\...\mcjolt_agent.dll hello` → `mcjolt.agent=hello`.
 
+## Okienko (`mcjolt-gui.exe`)
+
+Dwuklik na `mcjolt-gui.exe` — bez terminala i bez wpisywania komend:
+
+1. **Przeglądaj…** przy „Jar wejściowy” → wybierz moda,
+2. **Przeglądaj…** przy „Mapowania” → wybierz plik `.tiny` (lista namespace'ów czyta się
+   z nagłówka, więc nie trzeba ich znać),
+3. namespace docelowy wybiera się z listy (domyślnie ostatni, np. `named`),
+4. **Konwertuj** — wynik leci do `mod-namespace.jar` obok wejściowego (można zmienić
+   przyciskiem „Zapisz jako…”), a log zostaje w okienku.
+
+Na dole okna jest też PID + **Wstrzyknij agent** — to samo co `mcjolt inject`, szuka
+`mcjolt_agent.dll` obok exe (albo `MCJOLT_AGENT`). Okienko to czysty Win32 bez żadnych
+crate'ów GUI, więc buduje się tym samym toolchainem co CLI.
+
+Sam `mcjolt.exe` uruchomiony bez argumentów wypisuje pomoc i czeka na Enter zamiast
+zamykać okno po pół sekundy.
+
 ## Budowanie
 
 Projekt ma toolchain Rust **lokalnie** w `.toolchain/` (katalog jest w `.gitignore`),
@@ -46,12 +64,13 @@ export PATH="$PWD/.toolchain/cargo/bin:$PATH"
 cargo build --release
 ```
 
-Wynik: `target/release/mcjolt.exe` i `target/release/mcjolt_agent.dll`.
+Wynik: `target/release/mcjolt.exe`, `target/release/mcjolt-gui.exe` i
+`target/release/mcjolt_agent.dll`.
 Docelowy host: `x86_64-pc-windows-gnu` (linker: MinGW gcc).
 
-Gotowe binarki z ostatniego builda leżą też w [`dist/`](dist/): `mcjolt.exe` i
-`mcjolt_agent.dll` (razem tworzą komplet — DLL musi leżeć obok exe albo wskazać ją
-zmienną `MCJOLT_AGENT`).
+Gotowe binarki z ostatniego builda leżą też w [`dist/`](dist/): `mcjolt.exe`,
+`mcjolt-gui.exe` i `mcjolt_agent.dll` (DLL musi leżeć obok exe albo wskazać ją zmienną
+`MCJOLT_AGENT`).
 
 ## Użycie
 

@@ -5,9 +5,17 @@ edition.workspace = true
 license.workspace = true
 description = "Inspect, remap and attach a JVMTI agent to Minecraft mods"
 
+[lib]
+name = "mcjolt"
+path = "src/lib.rs"
+
 [[bin]]
 name = "mcjolt"
 path = "src/main.rs"
+
+[[bin]]
+name = "mcjolt-gui"
+path = "src/bin/mcjolt-gui.rs"
 
 [dependencies]
 zip = "2"
